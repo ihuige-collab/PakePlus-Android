@@ -16,6 +16,8 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
  *      对文本替换、内容插入与链接地址修改做重建，防止被框架覆盖。
  *   ⑦ 自定义右键菜单：拦截原生 contextmenu，弹出自建精简菜单（仅保留"复制"），
  *      以规避原生菜单中"另存为/打印/发送标签页/复制链接"等无法单独隐藏的项。
+ *   ⑧ URL 作用域选择器：部分规则（如某页 logo）仅在特定 pathname 下生效，
+ *      通过 getActiveSelectors() 在 CSS 预注入与 JS 兜底层动态合并，避免误伤其它页面。
  */
 
 (function () {
@@ -27,6 +29,9 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
 
   // 一、CSS 选择器目标（精确匹配 HTML 元素，零闪烁）
   // 注意：/ 在 CSS 选择器中需反斜杠转义，JS 字符串中写为 \\/
+  // 铁律：:has() 前必须带「专属基类」（如 div.xxx:has(...)），禁止裸 div / * 等通用标签直接接 :has()。
+  //   缘由：:has() 的后代匹配是传递的，裸 div:has(X) 会命中 X 的所有祖先 div（含最外层页面包裹容器），
+  //   导致整页被 display:none 而全白。本会话已因此整页空白 2 次，务必遵守。
   var TARGET_SELECTORS = [
     // 页脚（浅色主题）
     'footer.border-t.border-gray-200.bg-white\\/80.backdrop-blur-sm.mt-auto',
@@ -50,8 +55,6 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
     'button[aria-label="导出CSV表格"]',
     // 免责声明（按 class 隐藏）
     'div.text-ink-400',
-    // Logo 区域（含 youliao.info｜年份版本文字）
-    'div.logo',
     // 新窗口打开链接（国家基本药物目录 Dashboard）
     'a[href="/dashboards/essential-medicines-2026.html"]',
     // 数据资产状态卡片（整块隐藏）：根容器 .bg-surface-card.rounded-card.border.border-surface-border.p-6
@@ -77,7 +80,16 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
     // 页脚（内联 style footer：border-top + surface-card 背景，含版权 + 关于我们/数据说明/联系链接）
     // 无 class，用内联 style 子串 border-top:1px solid var(--surface-border) 锚定
     // ⚠️ 内联 style 序列化在个别浏览器/页面可能变化导致失效，请实测；若异常改用 footer 标签或提供父级上下文精修
-    'footer[style*="border-top:1px solid var(--surface-border)"]'
+    'footer[style*="border-top:1px solid var(--surface-border)"]',
+    // 底部版权栏（flex flex-col md:flex-row items-center justify-center gap-4）：含版权 + 冀ICP备 + 免责声明按钮 + 协作/反馈建议链接
+    // ⚠️ 基类必须锚定版权栏自身 flex 类组合，禁止裸 `div:has(...)`——:has 后代匹配会连坐最外层页面包裹 div 致整页空白（已踩坑）
+    // 用 div.flex.flex-col.md:flex-row.items-center.justify-center.gap-4 约束基类（最外层容器无此 flex 组合，不会命中）
+    // 再叠加 :has(a[href="https://beian.miit.gov.cn/"]) 二级约束（beian 链接全站唯一），精准整块隐藏该栏；沿用 CSS 预注入层零闪烁
+    'div.flex.flex-col.md\\:flex-row.items-center.justify-center.gap-4:has(a[href="https://beian.miit.gov.cn/"])',
+    // 协作链接（残留小字链接，独立于上述版权栏之外，故未被整块隐藏带走）：
+    //   锚定 a[href="/collab"] + 其专属 class 链 text-xs.text-ink-300.hover:text-ink-400.transition-colors（精确非通用，避免误伤其它链接）
+    //   / 在属性选择器字符串内无需转义；: 在 class 名中需 \\: 转义；沿用 CSS 预注入层零闪烁
+    'a[href="/collab"].text-xs.text-ink-300.hover\\:text-ink-400.transition-colors'
   ];
 
   // 二、文本关键词目标（按文本内容匹配，隐藏其父元素）
@@ -130,6 +142,17 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
     }
   ];
 
+  // 六、URL 作用域选择器（仅当 location.pathname 含指定子串时才应用，其它页面不生效）
+  // 格式: { path: '路径子串', selector: 'CSS选择器' }
+  // 与全局 TARGET_SELECTORS 不同，此类规则按 URL 隔离，避免误伤其它页面的同类元素。
+  var URL_SCOPED_SELECTORS = [
+    {
+      // 仅「国家基本药物目录 2026 版」页面隐藏其 logo，其它页面（含主站 logo / 其它 Dashboard logo）保留
+      path: '/dashboards/essential-medicines-2026',
+      selector: 'div.logo:has(span.logoMark)'
+    }
+  ];
+
   // 隐藏方式: "display" | "remove" | "visibility"
   var HIDE_MODE = 'display';
 
@@ -145,6 +168,20 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
   // ============================================================
   // 工具函数
   // ============================================================
+
+  // 合并全局选择器与当前 URL 匹配的 URL 作用域选择器
+  function getActiveSelectors() {
+    var list = TARGET_SELECTORS.slice();
+    if (location && location.pathname) {
+      for (var i = 0; i < URL_SCOPED_SELECTORS.length; i++) {
+        var sc = URL_SCOPED_SELECTORS[i];
+        if (sc.path && location.pathname.indexOf(sc.path) !== -1) {
+          list.push(sc.selector);
+        }
+      }
+    }
+    return list;
+  }
 
   function hideElement(el, reason) {
     if (!el) return;
@@ -178,7 +215,8 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
     var style = document.createElement('style');
     style.setAttribute('data-pakeplus-hide', '');
 
-    var selectorList = TARGET_SELECTORS.join(', ');
+    var activeSelectors = getActiveSelectors();
+    var selectorList = activeSelectors.join(', ');
     var cssRule;
 
     switch (HIDE_MODE) {
@@ -194,7 +232,7 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
 
     if (document.documentElement) {
       document.documentElement.appendChild(style);
-      log('CSS injected (' + TARGET_SELECTORS.length + ' selectors)');
+      log('CSS injected (' + activeSelectors.length + ' selectors)');
     } else {
       var poll = setInterval(function () {
         if (document.documentElement) {
@@ -405,11 +443,12 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
   // ============================================================
 
   function checkAndHideAll() {
+    var sels = getActiveSelectors();
     var hiddenCount = 0;
-    for (var i = 0; i < TARGET_SELECTORS.length; i++) {
-      var el = document.querySelector(TARGET_SELECTORS[i]);
+    for (var i = 0; i < sels.length; i++) {
+      var el = document.querySelector(sels[i]);
       if (el) {
-        hideElement(el, TARGET_SELECTORS[i]);
+        hideElement(el, sels[i]);
         hiddenCount++;
       }
     }
@@ -421,7 +460,8 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
     if (hidden > 0) log('Initially hidden ' + hidden + ' element(s) via selectors');
 
     var observer = new MutationObserver(function (mutations) {
-      // 收集新增元素，批量处理选择器匹配
+      // 收集新增元素，批量处理选择器匹配（URL 作用域在此动态评估）
+      var sels = getActiveSelectors();
       for (var i = 0; i < mutations.length; i++) {
         var addedNodes = mutations[i].addedNodes;
         for (var j = 0; j < addedNodes.length; j++) {
@@ -429,8 +469,8 @@ window.addEventListener("DOMContentLoaded",()=>{const t=document.createElement("
           if (node.nodeType !== Node.ELEMENT_NODE) continue;
 
           // 选择器匹配
-          for (var k = 0; k < TARGET_SELECTORS.length; k++) {
-            var sel = TARGET_SELECTORS[k];
+          for (var k = 0; k < sels.length; k++) {
+            var sel = sels[k];
             if (node.matches && node.matches(sel)) {
               hideElement(node, sel);
               continue;
